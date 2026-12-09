@@ -1,0 +1,69 @@
+# Makes a release of the package `chromium` of `ztk get` from a version of
+# CEF: it downloads the minimal distribution of CEF of each target from
+# the builds of CEF, packs it (tools/pack.tcl), signs the manifest with
+# the key of the runtimes of ztk, and publishes the release vVERSION.
+# It runs only on a request (Actions, Run workflow).
+# SPDX-License-Identifier: BSD-2-Clause
+name: release
+on:
+  workflow_dispatch:
+    inputs:
+      cef:
+        description: "The version of CEF, such as 156.0.34+g69a489b+chromium-156.0.8078.129"
+        required: true
+      prerelease:
+        description: "Publish as a pre-release"
+        type: boolean
+        default: true
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      CEF: ${{ inputs.cef }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: beetlebugorg/ztk
+          path: ztk
+      - uses: ./ztk/.github/actions/setup-zig
+      - name: Install ztcl and the tools
+        run: |
+          sudo apt-get install -y -q llvm zip xz-utils
+          v=$(gh release view -R beetlebugorg/ztcl --json tagName -q .tagName)
+          gh release download "$v" -R beetlebugorg/ztcl -p "ztcl-${v#v}-x86_64-linux-musl.tar.gz" -O ztcl.tar.gz
+          mkdir -p ztcl && tar -xzf ztcl.tar.gz -C ztcl --strip-components=1
+          find ztcl -name ztcl -type f -perm -u+x | head -1 | xargs -I{} ln -sf "$PWD/{}" /usr/local/bin/ztcl
+          ztcl --version
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Pack each target
+        run: |
+          version=${CEF%%+*}
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          mkdir -p out dist
+          for pair in x86_64-linux:linux64 aarch64-linux:linuxarm64 x86_64-macos:macosx64 aarch64-macos:macosarm64 x86_64-windows:windows64; do
+            target=${pair%%:*}; cef=${pair#*:}
+            name="cef_binary_${CEF}_${cef}_minimal"
+            url="https://cef-builds.spotifycdn.com/$(python3 -I -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1]))' "$name.tar.bz2")"
+            curl -fsSL -o cef.tar.bz2 "$url" || curl -fsSL -o cef.tar.bz2 "${url%.tar.bz2}.tar.xz"
+            mkdir -p cef && tar -xf cef.tar.bz2 -C cef
+            ztcl --allow file,channels,exec --tclsh tools/pack.tcl "cef/$name" "$target" "$version" out
+            gzip -9n -c "out/$target/package.zip" > "dist/ztk-runtime-$version-$target.gz"
+            rm -rf cef cef.tar.bz2 "out/$target/pkg"
+          done
+      - name: Sign the manifest
+        env:
+          ZTK_RUNTIME_SIGNING_KEY: ${{ secrets.ZTK_RUNTIME_SIGNING_KEY }}
+        run: |
+          [ -n "$ZTK_RUNTIME_SIGNING_KEY" ] || { echo "no secret ZTK_RUNTIME_SIGNING_KEY"; exit 1; }
+          zig run ztk/tools/runtime-sign.zig -- sign-package "$VERSION" out dist
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pre=""; [ "${{ inputs.prerelease }}" = "true" ] && pre="--prerelease"
+          printf 'The Chromium engine of ztk::webview: CEF %s.\n\nInstall: `ztk get chromium@%s`\n' "$CEF" "$VERSION" > notes.md
+          gh release create "v$VERSION" $pre --title "chromium $VERSION" --notes-file notes.md dist/*
